@@ -12,6 +12,7 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { resolve, join } from "node:path";
+import { engine } from "./container-engine.mjs";
 import { pruneTestInstallations } from "./test-fixture-cleanup.mjs";
 import { testBoxImage, removeTestImages } from "./test-box-images.mjs";
 import { cleanupSessionResources } from "./clean-room-resources.mjs";
@@ -59,7 +60,7 @@ async function command(binary, args, options = {}) {
 let cleaning;
 function cleanup() {
   return (cleaning ??= (async () => {
-    await command("docker", ["rm", "-f", name]).catch(() => {});
+    await command(engine, ["rm", "-f", name]).catch(() => {});
     const failures = [];
     // The driver records only resources created by this run, for host-side recovery.
     const ownership = await readFile(join(run, "work/resources.json"), "utf8")
@@ -77,20 +78,20 @@ function cleanup() {
       sessionIds: ids,
       model: `acp-clean-model-${suffix}`,
       egress,
-      docker: (args) => command("docker", args),
+      docker: (args) => command(engine, args),
     }).catch((error) => failures.push(error));
     for (const container of ownership.containers ?? []) {
       if (container === `acp-clean-model-${suffix}` || container === egress)
-        await command("docker", ["rm", "-f", container]).catch(() => {});
+        await command(engine, ["rm", "-f", container]).catch(() => {});
     }
     for (const network of ownership.networks ?? []) {
       if (network === `acp-clean-model-${suffix}-base`)
-        await command("docker", ["network", "rm", network]).catch(() => {});
+        await command(engine, ["network", "rm", network]).catch(() => {});
     }
     for (const child of children) child.kill("SIGTERM");
     // Attempt every owned tag, including builds that failed before ID capture.
     for (const base of [image, boxImage].filter(Boolean))
-      await removeTestImages(base, (args) => command("docker", args)).catch(
+      await removeTestImages(base, (args) => command(engine, args)).catch(
         (error) => failures.push(error),
       );
     if (failures.length)
@@ -183,16 +184,16 @@ try {
       join(run, "context", file),
     );
   boxImage = testBoxImage(manifest.version, suffix);
-  await command("docker", ["build", "-t", image, join(run, "context")]);
+  await command(engine, ["build", "-t", image, join(run, "context")]);
   createdImageId = (
-    await command("docker", ["image", "inspect", "--format", "{{.Id}}", image])
+    await command(engine, ["image", "inspect", "--format", "{{.Id}}", image])
   ).trim();
   assert.match(createdImageId, /^sha256:[0-9a-f]{64}$/);
   const socket = process.env.ACP_DOCKER_SOCKET ?? "/var/run/docker.sock";
   // Read the mounted socket in Docker's namespace: a sandbox may map its GID
   // to nobody even though the actual socket has a different owning group.
   const socketGroup = (
-    await command("docker", [
+    await command(engine, [
       "run",
       "--pull=never",
       "--rm",
@@ -217,7 +218,7 @@ try {
     { mode: 0o600 },
   );
   await command(
-    "docker",
+    engine,
     [
       "run",
       "--rm",

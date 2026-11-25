@@ -115,9 +115,8 @@ credentials, so CI never runs it.
 
 When a change alters behaviour that a gate asserts, search every gate for the
 old behaviour (`git grep` its wording and the names it checks in `scripts/`)
-and update each one, including gates this machine cannot run (the teardown
-gate needs Docker). A gate that never ran locally is not evidence; CI is the
-only run it gets.
+and update each one, including gates this machine cannot run. A gate that
+never ran locally is not evidence; CI is the only run it gets.
 
 Run routine checks through `quiet-run` (on PATH; `scripts/quiet-run.sh` is the
 fallback), which prints one line on success and a bounded tail on failure. Use

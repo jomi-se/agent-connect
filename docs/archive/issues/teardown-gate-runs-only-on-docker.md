@@ -1,6 +1,6 @@
 # The teardown gate runs only on Docker
 
-Status: ready-for-agent
+Status: done (2026-11-25)
 
 `scripts/gateway-teardown.mjs` finds `docker` on the PATH, fakes engine
 failures through a `bin/docker` wrapper and tells the gateway to use Docker.
@@ -20,3 +20,10 @@ behaviour.
   the cleanup checks.
 - Fail `npm run lint` when a script under `scripts/` that drives containers
   looks up `docker` itself instead of using `container-engine.mjs`.
+
+## Fixed
+
+The gate now takes its engine from `scripts/container-engine.mjs` and passes
+all 13 cases on rootless Podman, including the crash case that replaces the
+egress and its keepalive. `npm run lint` runs `scripts/container-engine-guard.mjs`,
+which fails a script under `scripts/` that looks up or spawns `docker` itself.

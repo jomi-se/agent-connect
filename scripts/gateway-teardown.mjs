@@ -21,6 +21,7 @@ import WebSocket from "ws";
 import { stopFixtureChild } from "./test-fixture-cleanup.mjs";
 import { requireBoxImage } from "./test-box-images.mjs";
 import { gatewayTestBinary } from "./gateway-test-binary.mjs";
+import { engine, engineEnv, ownerIdentity } from "./container-engine.mjs";
 
 const image = requireBoxImage();
 const exec = promisify(execFile);
@@ -36,8 +37,10 @@ const origin = "http://teardown.example";
 const token = "deterministic-teardown-fixture";
 const componentLabel = "org.agent-connect.component";
 const sessionLabel = "org.agent-connect.session";
-const realDocker = (
-  await exec("sh", ["-c", "command -v docker"])
+// The fault wrapper below is placed on PATH under the engine's own name.
+// Resolve the real binary first, or the wrapper would call itself.
+const realEngine = (
+  await exec("sh", ["-c", 'command -v "$1"', "lookup", engine])
 ).stdout.trim();
 const children = new Set();
 const sockets = new Set();
@@ -56,24 +59,74 @@ async function command(bin, args, options = {}) {
     })
   ).stdout.trim();
 }
-const docker = (args) => command(realDocker, args);
+const runEngine = (args) => command(realEngine, args);
 function immutableId(output) {
-  assert.match(output, /^[a-f0-9]{64}$/i, "expected immutable Docker ID");
+  assert.match(output, /^[a-f0-9]{64}$/i, "expected an immutable engine id");
   return output;
+}
+function missingResource(error) {
+  // A missing resource proves cleanup; a daemon failure does not. Docker says
+  // "No such container:", "No such network:" and "network ... not found". Podman
+  // says "no such container", "no such object" and "unable to find network
+  // with name or ID ...".
+  const text = `${error.stderr ?? ""}\n${error.message ?? ""}`;
+  return /no such (?:container|network|object)\b|unable to find network with name or ID|network\b.*\bnot found/i.test(
+    text,
+  );
 }
 async function inspect(kind, name) {
   try {
-    return JSON.parse(await docker(["inspect", "--type", kind, name]))[0];
+    return JSON.parse(await runEngine(["inspect", "--type", kind, name]))[0];
   } catch (error) {
-    // A missing resource proves cleanup; a daemon failure does not.
-    if (
-      /No such (container|network):|network .* not found/.test(
-        error.stderr ?? "",
-      )
-    )
-      return null;
+    if (missingResource(error)) return null;
     throw error;
   }
+}
+// Rootless Podman drops the egress network when the last other container
+// leaves it, so the gateway keeps a companion alive for as long as it serves.
+// That companion is not a session resource: session cleanup leaves it, and a
+// stopped gateway removes it with the egress.
+const keepaliveOwner = "acp-egress-keepalive";
+const keepaliveName = (egress) => `${egress}-keepalive`;
+function assertBoundedLogs(container) {
+  const logs = container.HostConfig.LogConfig;
+  if (engine === "podman") {
+    // The journal keeps the egress's lines after the container is gone, and
+    // journald applies its own size limit. Docker rotates a json-file.
+    assert.equal(logs.Type, "journald");
+    return;
+  }
+  assert.equal(logs.Config["max-size"], "10m");
+}
+async function assertKeepaliveServing(egress) {
+  if (engine !== "podman") return null;
+  const keepalive = await inspect("container", keepaliveName(egress));
+  assert.equal(
+    keepalive?.State.Running,
+    true,
+    "the egress keepalive stays up while the gateway serves; it is not a session leak",
+  );
+  assert.equal(keepalive.Config.Labels?.[componentLabel], keepaliveOwner);
+  return keepalive;
+}
+async function assertKeepaliveGone(egress) {
+  if (engine !== "podman") return;
+  assert.equal(
+    await inspect("container", keepaliveName(egress)),
+    null,
+    "the gateway removes its egress keepalive when it stops",
+  );
+}
+// Isolated HOME so the run has no harness state. engineEnv puts back the
+// paths a rootless engine needs to reach the same image store.
+function childEnv(dir, extra = {}) {
+  return {
+    ...engineEnv(),
+    PATH: process.env.PATH,
+    HOME: dir,
+    LANG: "C.UTF-8",
+    ...extra,
+  };
 }
 async function waitFor(predicate, label, timeout = 20000) {
   const deadline = Date.now() + timeout;
@@ -136,36 +189,44 @@ await copyFile(sourceBinary, binary);
 await chmod(binary, 0o755);
 await mkdir(join(root, "bin"));
 await mkdir(join(root, "logs"), { mode: 0o700 });
+// The gateway looks the engine up on PATH by name. This wrapper is that name,
+// and it forwards to the real binary. It can reject a create or drop a create
+// response, which is how the startup cases exercise recovery.
+const wrapper = join(root, "bin", engine);
 await writeFile(
-  join(root, "bin/docker"),
+  wrapper,
   `#!/bin/sh
 if { [ "$1" = create ] && [ "$ACP_TEARDOWN_FAULT" = reject ]; }; then
   echo "Injected container-create rejection" >&2
   exit 1
 fi
 if { [ "$1" = create ] && [ "$ACP_TEARDOWN_FAULT" = lost-box ]; } || { [ "$1" = network ] && [ "$2" = create ] && [ "$ACP_TEARDOWN_FAULT" = lost-network ]; }; then
-  "$ACP_REAL_DOCKER" "$@" >/dev/null
+  "$ACP_REAL_ENGINE" "$@" >/dev/null
   status=$?
   if [ "$status" = 0 ]; then echo "Injected lost create response" >&2; exit 1; fi
   exit "$status"
 fi
 if [ "$1" = create ] && [ "$ACP_TEARDOWN_FAULT" = delay ]; then
-  "$ACP_REAL_DOCKER" "$@"
+  "$ACP_REAL_ENGINE" "$@"
   status=$?
   touch "$ACP_TEARDOWN_MARKER"
   sleep 3
   exit "$status"
 fi
-exec "$ACP_REAL_DOCKER" "$@"
+exec "$ACP_REAL_ENGINE" "$@"
 `,
 );
-await chmod(join(root, "bin/docker"), 0o755);
+await chmod(wrapper, 0o755);
 // CI's Docker is rootful, which serve refuses unless the configuration
-// accepts it; the rest of the gateway comes from flags.
+// accepts it. Rootless Podman is not rootful and needs no acceptance. The
+// rest of the gateway comes from flags.
 const serveConfig = join(root, "serve-config.json");
 await writeFile(
   serveConfig,
-  JSON.stringify({ allow_rootful_engine: true, box_refresh: false }),
+  JSON.stringify({
+    ...(engine === "docker" ? { allow_rootful_engine: true } : {}),
+    box_refresh: false,
+  }),
   { mode: 0o600 },
 );
 
@@ -203,9 +264,12 @@ function serveArgs(dir, egress, port) {
   ];
 }
 
-// A crashed gateway leaves its egress; the next one takes over the same
-// container: restarted by ID when stopped (a crash and then a reboot), with
-// its restart policy and log cap, and removed when that gateway stops.
+// A crashed gateway leaves its egress. The next start does not trust it: a
+// service manager that killed the previous run may have left it unwatched and
+// still reported running. The new gateway replaces it (a new ID, the old one
+// gone), with its restart policy and bounded logs, and removes it
+// when that gateway stops. On Podman the keepalive is replaced and removed
+// with the egress.
 async function restartAfterCrash() {
   const mode = "restart-after-crash";
   const dir = join(root, mode);
@@ -216,12 +280,7 @@ async function restartAfterCrash() {
     let log = "";
     const child = spawn(binary, serveArgs(dir, egressName, await freePort()), {
       stdio: ["ignore", "ignore", "pipe"],
-      env: {
-        PATH: process.env.PATH,
-        HOME: dir,
-        LANG: "C.UTF-8",
-        AGENT_CONNECT_CONTAINER_ENGINE: "docker",
-      },
+      env: childEnv(dir),
     });
     children.add(child);
     child.stderr.on("data", (data) => {
@@ -232,11 +291,12 @@ async function restartAfterCrash() {
   }
   const crashed = await serve();
   const egress = await inspect("container", egressName);
+  const keepalive = await assertKeepaliveServing(egressName);
   crashed.kill("SIGKILL");
   await waitFor(() => crashed.exitCode !== null || crashed.signalCode, mode);
   children.delete(crashed);
   assert.equal((await inspect("container", egress.Id))?.State.Running, true);
-  await docker(["stop", egress.Id]);
+  await runEngine(["stop", egress.Id]);
   const next = await serve();
   const taken = await inspect("container", egressName);
   // A start never trusts an egress an earlier run left: a service manager
@@ -251,9 +311,22 @@ async function restartAfterCrash() {
     null,
     "the earlier egress is removed, not left beside the new one",
   );
+  if (keepalive) {
+    const replaced = await assertKeepaliveServing(egressName);
+    assert.notEqual(
+      replaced.Id,
+      keepalive.Id,
+      "a starting gateway replaces the keepalive an earlier run left",
+    );
+    assert.equal(
+      await inspect("container", keepalive.Id),
+      null,
+      "the earlier keepalive is removed, not left beside the new one",
+    );
+  }
   assert.equal(taken.State.Running, true);
   assert.equal(taken.HostConfig.RestartPolicy.Name, "unless-stopped");
-  assert.equal(taken.HostConfig.LogConfig.Config["max-size"], "10m");
+  assertBoundedLogs(taken);
   await stop(next);
   children.delete(next);
   assert.equal(
@@ -261,6 +334,7 @@ async function restartAfterCrash() {
     null,
     "the gateway removes its egress when it stops",
   );
+  await assertKeepaliveGone(egressName);
   reports.push({ mode, replacedOnStart: true, removedAtStop: true });
   console.log(`OK gateway teardown ${mode}`);
 }
@@ -289,16 +363,12 @@ async function runCase(mode) {
     serveArgs(dir, preflightFailure ? modelName : egressName, port),
     {
       stdio: ["ignore", "ignore", "pipe"],
-      env: {
+      env: childEnv(dir, {
         PATH: `${join(root, "bin")}:${process.env.PATH}`,
-        HOME: dir,
-        LANG: "C.UTF-8",
-        // A Docker-only suite: left to choose, the gateway may prefer Podman.
-        AGENT_CONNECT_CONTAINER_ENGINE: "docker",
-        ACP_REAL_DOCKER: realDocker,
+        ACP_REAL_ENGINE: realEngine,
         ACP_TEARDOWN_FAULT: fault,
         ACP_TEARDOWN_MARKER: join(dir, "created"),
-      },
+      }),
     },
   );
   children.add(child);
@@ -470,6 +540,11 @@ async function runCase(mode) {
         null,
         "the gateway removes its egress when it stops",
       );
+      await assertKeepaliveGone(egressName);
+    } else if (child.exitCode === null && child.signalCode === null) {
+      // Session cleanup is done and the gateway is still serving. The
+      // keepalive belongs to that gateway, so it is still running.
+      await assertKeepaliveServing(egressName);
     }
     for (const id of sharedContainers)
       assert.equal(
@@ -488,20 +563,31 @@ async function runCase(mode) {
 
 let failure;
 try {
+  // Podman prints the name. Cleanup removes by ID so a reused name cannot be
+  // deleted in its place; inspect reports that ID on both engines.
+  await runEngine(["network", "create", "--internal", baseName]);
   sharedNetworks.push(
-    immutableId(await docker(["network", "create", "--internal", baseName])),
+    immutableId(
+      await runEngine([
+        "inspect",
+        "--type",
+        "network",
+        "--format",
+        "{{.Id}}",
+        baseName,
+      ]),
+    ),
   );
   sharedContainers.push(
     immutableId(
-      await docker([
+      await runEngine([
         "run",
         "--detach",
         "--name",
         modelName,
         "--network",
         sharedNetworks[0],
-        "--user",
-        `${process.getuid()}:${process.getgid()}`,
+        ...ownerIdentity(`${process.getuid()}:${process.getgid()}`),
         "--entrypoint",
         "node",
         "--mount",
@@ -558,31 +644,37 @@ try {
       }
     }
     for (const resource of owned.filter(({ kind }) => kind === "container"))
-      await docker(["rm", "--force", resource.id]).catch((error) => {
+      await runEngine(["rm", "--force", resource.id]).catch((error) => {
         failure ??= error;
       });
     for (const resource of owned.filter(({ kind }) => kind === "network")) {
       for (const peer of [...sharedContainers, egressName])
-        await docker([
+        await runEngine([
           "network",
           "disconnect",
           "--force",
           resource.id,
           peer,
         ]).catch(() => {});
-      await docker(["network", "rm", resource.id]).catch((error) => {
+      await runEngine(["network", "rm", resource.id]).catch((error) => {
         failure ??= error;
       });
     }
   }
-  // A gateway that did not exit cleanly leaves its egress behind.
-  await docker(["rm", "--force", egressName]).catch(() => {});
+  // A gateway that did not exit cleanly leaves its egress behind, and on
+  // Podman the keepalive that holds the egress network open. A rejected
+  // start can leave a keepalive named for the container it refused.
+  if (engine === "podman") {
+    for (const name of [egressName, modelName])
+      await runEngine(["rm", "--force", keepaliveName(name)]).catch(() => {});
+  }
+  await runEngine(["rm", "--force", egressName]).catch(() => {});
   for (const id of sharedContainers.reverse())
-    await docker(["rm", "--force", id]).catch((error) => {
+    await runEngine(["rm", "--force", id]).catch((error) => {
       failure ??= error;
     });
   for (const id of sharedNetworks)
-    await docker(["network", "rm", id]).catch((error) => {
+    await runEngine(["network", "rm", id]).catch((error) => {
       failure ??= error;
     });
   await writeFile(

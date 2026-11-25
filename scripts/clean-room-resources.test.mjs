@@ -158,6 +158,7 @@ test("actual driver cleanup reports preserved peers after attempting other owned
     return fixture.docker(args);
   };
   const cleanup = new Function(
+    "engine",
     "command",
     "readFile",
     "readdir",
@@ -172,6 +173,7 @@ test("actual driver cleanup reports preserved peers after attempting other owned
     "cleanupSessionResources",
     body + "\nreturn cleanup;",
   )(
+    "docker",
     command,
     async () => "{}",
     async () => [own],
