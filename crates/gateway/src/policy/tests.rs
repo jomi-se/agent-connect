@@ -282,6 +282,23 @@ async fn each_permission_profile_is_asserted() {
             "no",
         ),
         (json!({"title":"Bash","name":"Bash"}), "no"),
+        // codex-acp 2.13: the same display title, with server and tool in rawInput.
+        (
+            json!({"title":"app: approved","rawInput":{"server":"app","tool":"approved","arguments":{}}}),
+            "yes",
+        ),
+        (
+            json!({"title":"app: approved","rawInput":{"server":"other","tool":"approved"}}),
+            "no",
+        ),
+        (
+            json!({"title":"app: unapproved","rawInput":{"server":"app","tool":"unapproved"}}),
+            "no",
+        ),
+        (
+            json!({"title":"app: approved","rawInput":{"command":"mcp.app.approved"}}),
+            "no",
+        ),
     ] {
         let mut tool_call = tool_call;
         tool_call["toolCallId"] = json!("call");
@@ -479,6 +496,46 @@ async fn attribution_titles_clear_on_terminal_update_and_turn_completion() {
         })
         .collect();
     assert_eq!(choices, ["yes", "no", "no", "no"]);
+    assert!(delivered.lock().unwrap().is_empty());
+}
+#[tokio::test]
+async fn codex_acp_display_titles_attribute_through_raw_input() {
+    // codex-acp 2.13 titles an MCP call `server: tool` and keeps both in rawInput;
+    // the permission prompt that follows reuses the call's id with an empty title.
+    let permission = json!({"sessionId":"owned","toolCall":{"toolCallId":"app-call","title":""},"options":[{"kind":"allow_once","optionId":"yes","name":"Allow"},{"kind":"reject_once","optionId":"no","name":"Reject"}]});
+    let prompts = [
+        json!({"title":"app: approved","rawInput":{"server":"app","tool":"approved","arguments":{}}}),
+        json!({"title":"app: approved"}),
+        json!({"title":"app: approved","rawInput":{"server":"elsewhere","tool":"approved","arguments":{}}}),
+    ]
+    .map(|fields| {
+        let mut update = json!({"sessionUpdate":"tool_call","toolCallId":"app-call","status":"pending"});
+        update
+            .as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        let mut prompt = probe("session/request_permission", permission.clone());
+        // Each prompt finishes its call first, so no attribution carries over.
+        prompt["updates"] = json!([
+            {"sessionUpdate":"tool_call_update","toolCallId":"app-call","status":"completed"},
+            update
+        ]);
+        prompt
+    });
+    let (results, delivered, _) = run(
+        config(PermissionProfile::ReadOnly),
+        json!({}),
+        prompts.to_vec(),
+        vec![],
+    )
+    .await;
+    let choices: Vec<_> = results
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|result| result.as_ref().unwrap()["outcome"]["optionId"].clone())
+        .collect();
+    assert_eq!(choices, ["yes", "no", "no"]);
     assert!(delivered.lock().unwrap().is_empty());
 }
 #[tokio::test]

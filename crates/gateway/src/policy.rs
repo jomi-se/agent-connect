@@ -37,8 +37,8 @@ pub enum PermissionProfile {
     DenyAll,
     /// Allow only prompts attributable to a granted application tool; deny
     /// every harness-native action. Attribution uses the adapters' tool-call
-    /// titles (`mcp.app.*` for codex-acp) and names (`mcp__app__*` for
-    /// claude-agent-acp),
+    /// `rawInput` server and tool (codex-acp), older codex-acp titles
+    /// (`mcp.app.*`) and names (`mcp__app__*` for claude-agent-acp),
     /// which is harness-specific: acceptable for a host-run smoke test, not as
     /// a production boundary.
     AppToolsOnly,
@@ -134,8 +134,9 @@ struct PolicyState {
     declared_servers: HashSet<String>,
     session_id: Option<String>,
     prompting: bool,
-    /// toolCallId -> latest title seen in `session/update`, for attributing
-    /// permission prompts whose own title is empty (codex-acp MCP prompts).
+    /// toolCallId -> latest name or title seen in `session/update`, for
+    /// attributing permission prompts whose own title is empty (codex-acp
+    /// MCP prompts).
     tool_titles: BTreeMap<String, String>,
     /// The agent message whose first chunk was last logged: a reply streams
     /// as many chunks, and only its first is worth a line.
@@ -508,18 +509,20 @@ impl PolicyHandler {
                             Some("completed" | "failed")
                         ) {
                             state.tool_titles.remove(id);
-                        } else if let Some(title) = ["name", "title"]
-                            .iter()
-                            .find_map(|key| update.get(key).and_then(Value::as_str))
-                            .filter(|t| !t.is_empty())
-                        {
+                        } else if let Some(title) = codex_mcp_name(update).or_else(|| {
+                            ["name", "title"]
+                                .iter()
+                                .find_map(|key| update.get(key).and_then(Value::as_str))
+                                .filter(|t| !t.is_empty())
+                                .map(str::to_owned)
+                        }) {
                             if state.tool_titles.len() >= MAX_TOOL_TITLES
                                 && !state.tool_titles.contains_key(id)
                             {
                                 // Only an attribution hint. Dropping hints fails closed for AppToolsOnly.
                                 state.tool_titles.clear();
                             }
-                            state.tool_titles.insert(id.to_string(), title.to_string());
+                            state.tool_titles.insert(id.to_string(), title);
                         }
                     }
                     pass(Dispatch::Notification(notification))
@@ -697,8 +700,12 @@ impl PolicyHandler {
             .and_then(Value::as_str)
             .and_then(|id| self.state.lock().unwrap().tool_titles.get(id).cloned())
             .unwrap_or_default();
+        let own_mcp_name = params
+            .get("toolCall")
+            .and_then(codex_mcp_name)
+            .unwrap_or_default();
         let app = &self.config.app_server_name;
-        let is_app_tool = [own_name, own_title, seen_title.as_str()]
+        let is_app_tool = [own_name, own_title, &own_mcp_name, seen_title.as_str()]
             .iter()
             .any(|title| {
                 title
@@ -752,6 +759,17 @@ impl PolicyHandler {
         responder.respond(outcome)?;
         Ok(Handled::Yes)
     }
+}
+
+/// codex-acp's MCP tool call carries its server and tool as structured
+/// `rawInput` beside a display title. Since 2.13 the title reads
+/// `server: tool`, which is for people and never attributes a prompt; this
+/// rebuilds the `mcp.server.tool` name the title used to carry.
+fn codex_mcp_name(tool_call: &Value) -> Option<String> {
+    let input = tool_call.get("rawInput")?;
+    let server = input.get("server")?.as_str()?;
+    let tool = input.get("tool")?.as_str()?;
+    Some(format!("mcp.{server}.{tool}"))
 }
 
 fn inner_method(params: &Value) -> Option<&str> {
