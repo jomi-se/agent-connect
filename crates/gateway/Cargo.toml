@@ -8,8 +8,8 @@ repository = "https://github.com/jomi-se/agent-connect"
 description = "Consent-enforcing ACP gateway for user-owned agents"
 
 [dependencies]
-agent-client-protocol = { version = "=5.5.1", features = ["unstable_mcp_over_acp"] }
-agent-client-protocol-conductor = "=5.5.1"
+agent-client-protocol = { version = "=5.10.0", features = ["unstable_mcp_over_acp"] }
+agent-client-protocol-conductor = "=5.10.0"
 anyhow = "1"
 rpassword = "7"
 inquire = { version = "0.9", default-features = false, features = ["crossterm", "fuzzy"] }
