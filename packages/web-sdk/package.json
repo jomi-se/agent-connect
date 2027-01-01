@@ -37,7 +37,7 @@
   },
   "dependencies": {
     "@agentclientprotocol/sdk": "2.9.1",
-    "@cfworker/json-schema": "4.1.6",
+    "@cfworker/json-schema": "4.2.0",
     "zod": "4.6.7"
   },
   "peerDependencies": {
@@ -49,15 +49,15 @@
     }
   },
   "devDependencies": {
-    "@ai-sdk/react": "4.0.184",
-    "@types/react": "19.3.0",
+    "@ai-sdk/react": "4.0.216",
+    "@types/react": "19.3.4",
     "@types/react-dom": "19.3.0",
-    "ai": "7.0.179",
+    "ai": "7.1.20",
     "react": "19.3.1",
     "react-dom": "19.3.1",
     "typescript": "6.0.3",
-    "vite": "8.3.8",
-    "vitest": "5.1.1"
+    "vite": "8.4.6",
+    "vitest": "5.1.2"
   },
   "engines": {
     "node": ">=22"
